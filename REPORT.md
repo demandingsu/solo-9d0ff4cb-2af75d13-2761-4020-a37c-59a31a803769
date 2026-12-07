@@ -1,8 +1,163 @@
 # 验收报告：辩论赛导播短队名表服务
 
-日期：2026-12-07　工作区：`/workspace`（git 分支 `main`，基线提交 `deac82b`）
+日期：2026-12-07　工作区：`/workspace`（git 分支 `main`，基线提交 `393544a`）
 
-## 1. 需求逐条落实
+---
+
+## 0. 增量交付：场次追查提速（`/api/events/trace`）
+
+导播要查“几场比赛是不是被同一批换队波及”。本轮在不改动原有最近事件查询的前提下，
+交付按选场直接命中日志的索引化追查、快照式分页与世代失效保护，并补齐自测与 /docs 演示。
+
+### 0.1 需求逐条落实
+
+| 本轮要求 | 落实位置与做法 |
+|---|---|
+| 给 `/api/events` 的追查提速，按所选场次直接找相关日志，按入账序号倒序分页 | 新增 `GET /api/events/trace`（`app/main.py` 路由、`app/trace.py` 查询）；序号倒序键集分页（`seq DESC`，`limit+1` 判 `has_more`）；`GET /api/events` 带 `match_ids/page_token/cursor` 时委托同一实现，不带参数时仍是原最近事件流 |
+| 登记日志按登记场次查 | `extract_match_refs("register", payload)` 取 `payload.match_id`，写入索引角色 `register` |
+| 换队日志按提交的整批场次查，被退回的批次也一样 | `swap` 与 `swap_rejected` 均取 `payload.changes[*].match_id`（角色 `swap_batch`）；两条退回留痕路径（`SWAP_TARGET_SCREENED`、`SWAP_INFEASIBLE`）在事件 INSERT 后、COMMIT 前同事务写索引 |
+| 一条事件命中多场只列一次 | 索引主键 `(event_seq, match_id) WITHOUT ROWID`；页序号查询 `SELECT DISTINCT event_seq`；响应 `matched_match_ids` 回显命中的所选场次（≥2 即“同一批波及多场”，首页标黄徽章） |
+| 后续各页沿用首查选的场次和当时已入账的范围 | 首查在 WAL 读事务内取 `as_of_seq=MAX(events.seq)` 与 `epoch`，写入 HMAC-SHA256 签名页标记（claims：`v/ep/m/as/c`）；翻页查询固定 `seq <= as_of` 且键集 `seq < c`；页标记验签后以标记内选场为准，另传不同 `match_ids` 报 `400 TRACE_QUERY_MISMATCH` |
+| 赛程清空或重载后，即使序号重用，旧页标记也要退回并提示重查 | `setup_competition`（`/api/setup`、`/api/demo/seed` 的 canonical/infeasible）与 `reset_state` 在同一写事务内 `DELETE FROM events` + `DELETE FROM sqlite_sequence` + 清空索引 + `trace.rotate_generation()`（UUID 轮换 `trace_epoch`，保留签名密钥）；旧标记 epoch 不符 → `409 TRACE_PAGE_STALE`（`details.reason=generation_changed`，消息含“重新查询（重查）”）；setup 求解失败回滚时世代/索引/事件一并恢复 |
+| 旧 SQLite 数据直接可用，首次整理后每页无需扫描别场日志 | schema 新增 `event_match_index` 与 `idx_ematch_match_seq(match_id, event_seq DESC)`（`CREATE TABLE IF NOT EXISTS`，旧库自动加表）；`organize_trace_index()` 首次调用（lifespan 启动 + 每次追查入口）全量解析历史 events.payload 幂等回填，置 `meta.trace_index_version=1`，之后走覆盖索引；新事件全部在业务事务内同步维护索引 |
+| 原来的最近事件查询照常 | `/api/events` 无追查参数时逐字保留 `list_events(limit)` 旧信封 `{"events":[...]}`；既有 21 个用例与 `scripts/live_check.py` 40 项断言本轮全部复跑通过 |
+| 交付可启动的 Docker Compose，在 /docs 演示 | `docker-compose.yml` + `Dockerfile` 不变结构即可携带新模块（`COPY app ./app` 含 `trace.py`）；新端点带完整中文 OpenAPI 描述，出现在 `/docs`（Swagger）与 `/openapi.json`；首页 `/` 新增“场次追查”面板（选场/首查/下一页/失效提示）；README 新增第 9 步演示路径与完整契约 |
+| 收尾核对改动，自测整批退回、翻页期间新入账和重载，写明实现、实测结果和余项 | 新增 `tests/test_events_trace.py` 12 例（全量 **33 passed**）；新增 `scripts/trace_check.py` 真实 uvicorn HTTP 自测 **49 项断言全过、退出码 0**，转录 `docs/trace_check_transcript.txt`；本报告 0.4/0.6 节记录实测与余项 |
+
+### 0.2 实现结构与关键设计
+
+- **新表/索引**（`app/db.py` SCHEMA）：
+  ```sql
+  CREATE TABLE IF NOT EXISTS event_match_index (
+      event_seq  INTEGER NOT NULL REFERENCES events(seq) ON DELETE CASCADE,
+      match_id   TEXT NOT NULL,
+      match_role TEXT NOT NULL,
+      PRIMARY KEY (event_seq, match_id)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS idx_ematch_match_seq
+      ON event_match_index(match_id, event_seq DESC);
+  ```
+  索引是纯派生数据：可随时从 events.payload 重建；事件删除经外键级联，清空事务另显式清表。
+- **唯一提取规则**集中在 `app/trace.py:extract_match_refs`，服务层 5 个事件写入点
+  （setup/seed、register、成功 swap、两类 swap_rejected、备用 `_record_event`）
+  全部在同一事务调用 `trace.index_event`，保证“事件入账即可被追查”。
+- **页标记**：`base64url(JSON claims).HMAC-SHA256(meta.trace_token_secret)`；
+  密钥存库且跨清空/重载保留，使旧标记能通过验签并拿到精确的 `TRACE_PAGE_STALE`
+  （而不是含糊的非法标记）；标记不透明、不可伪造（无密钥）。
+- **一致性**：单次页查询在一个 WAL 读事务内读取 epoch/as_of 并完成索引序号查询、
+  事件回表、命中场次回查，读到同一快照；并发清空/重载要么在该快照前提交（直接判
+  世代失效），要么在快照后提交（本页仍按旧世代完整返回），不会出现跨世代拼页。
+- **响应信封**：`{mode:"match_trace", query:{match_ids,as_of_seq,epoch,page_size},
+  pagination:{limit,returned,total,has_more,next_page_token,next_cursor}, events:[
+  {seq,type,created_at,payload,result,matched_match_ids}]}`；
+  `next_cursor` 为 `next_page_token` 的兼容别名。
+- **错误码**：`400 TRACE_MATCHES_REQUIRED`、`400 TRACE_BAD_MATCH_ID`、
+  `400 TRACE_TOO_MANY_MATCHES`（≤50 场）、`400 TRACE_TOKEN_INVALID`、
+  `400 TRACE_QUERY_MISMATCH`、`409 TRACE_PAGE_STALE`；`limit` 由 FastAPI
+  `Query(ge=1,le=100)` 与服务层双重夹取。
+
+### 0.3 测试与实测结果（本环境真实执行）
+
+环境：Python 3.11.2（无系统 pip/venv，已用 get-pip 在仓库 `.venv` 内引导），
+依赖按 `requirements.txt` 钉版安装（fastapi 0.115.6 / pydantic 2.10.4 /
+uvicorn 0.34.0 / httpx 0.28.1），pytest 9.2.0；工作区 `/workspace`。
+
+**(a) 全量自动化 ` .venv/bin/python -m pytest -q`：`33 passed`**
+（基线 21 例全部保持通过；新增 `tests/test_events_trace.py` 12 例）。
+新增用例覆盖：登记/整批换队/两类退回命中规则与多场去重、逗号分隔与
+`/api/events?match_ids=` 兼容入口、原事件流信封不变、12 笔换队 5 条页大小的
+键集分页无重复/全局倒序、翻页途中新增 3 笔被 as_of 快照排除而新首查见 15 条、
+reset 与 seed 重载后旧 token 409 且 seq 重用（seed=1/cross=2）不复活标记、
+token 换选场 400、参数校验、`/docs`+openapi+首页面板、以及**无索引旧库**
+（手工构造只有 events/meta 的 legacy.db）首查回填 + EXPLAIN 走覆盖索引 +
+二次查询幂等 + 旧库原事件查询可用。
+
+**(b) 专项 HTTP 自测 `.venv/bin/python scripts/trace_check.py`：退出码 0，49 项 PASS**，
+完整转录 `docs/trace_check_transcript.txt`。关键实测摘录：
+
+```
+阶段 A（旧库：仅 events/meta，304 条历史事件，含 300 条 m1 换队）
+  [PASS] 旧库确无 event_match_index 表
+  [PASS] 旧库首查 m7 -> 200（仅命中跨场批次 seq=2）
+  [PASS] 旧库 m1 翻完全部页命中 302 条（期望 302）；跨页无重复且全局 seq 倒序
+  [PASS] 首条 seq=304、末条 seq=3；页数=16（15×20+2）
+  分页请求耗时：avg=6.52ms max=7.16ms（16 页，全部走索引）
+  EXPLAIN QUERY PLAN: SEARCH event_match_index USING COVERING INDEX
+      idx_ematch_match_seq (match_id=? AND event_seq<?)
+  [PASS] 索引已回填且 m1 关联 302 行；meta trace_index_version=1 / trace_epoch 存在
+
+阶段 B1 整批退回与同批多场
+  trace m1,m7 -> [seq5 swap_rejected[m1] SCREENED, seq4 swap_rejected[m1] SCREENED,
+                  seq3 swap[m7] 跨场5场, seq2 register[m1]]
+  [PASS] 多场退回批次（m1 已上屏 + m9）选 m1,m9 时该事件 matched=["m1","m9"] 只列一次
+  [PASS] 选 m2,m7：cross-swap 一条事件 matched=["m2","m7"]，payload 仍为完整 5 场批次
+
+阶段 B2 翻页期间新入账
+  首查 as_of_seq=13 第1页 seq=[13,12,11,10,9]（limit=5，total=12）
+  翻页途中再入账 3 笔（seq 14/15/16）
+  [PASS] 旧标记走完 3 页（5+5+2）恰为原 12 条、无重复、全部 <= as_of
+  [PASS] 新首查 total=15，最新 seq>as_of
+
+阶段 B3 重载/清空
+  重载后 cross event_seq=2（seed=1，序号确实重用）
+  [PASS] 小赛世界旧标记经 seed 重载 -> 409 TRACE_PAGE_STALE（消息含“重查”）
+  [PASS] canonical 世界旧标记经 reset 清空 -> 409 TRACE_PAGE_STALE
+  [PASS] 清空后重查返回空页；重载后重查 m1,m7 命中新 cross seq=2
+  [PASS] 无参数 400 TRACE_MATCHES_REQUIRED；伪造标记 400 TRACE_TOKEN_INVALID
+```
+
+**(c) 基线回归 `.venv/bin/python scripts/live_check.py`：退出码 0，40 项 PASS**
+（含 8 轮 HTTP 并发赛跑分布 register-first=2 / swap-first=6，全部满足线性化不变量；
+跨场改名 t_xf2 星火→火、两种碰撞路径、infeasible 退回、重启持久化均仍通过），
+转录已刷新到 `docs/live_check_transcript.txt`，服务日志 `docs/uvicorn_live.log`。
+
+另核验：`python -m compileall app scripts tests` 通过；`/openapi.json` 注册
+`/api/events/trace`；首页 HTML 含追查面板脚本；`docker-compose.yml` 结构未改且
+仍为 8000 端口 + 命名卷 + `AUTO_SEED=1`（本轮新增代码在已 `COPY app ./app` 范围内）。
+
+### 0.4 本轮改动清单（相对本轮开始时的工作区）
+
+```
+app/trace.py                 新增：提取规则/旧库整理回填/世代与 HMAC 页标记/索引分页
+app/db.py                    SCHEMA 新增 event_match_index 表与 idx_ematch_match_seq
+app/service.py               5 个事件写入点同事务维护索引；setup/reset 同事务轮换世代、
+                             保留 trace_* meta；新增 service.trace_events 错误翻译
+app/main.py                  新增 GET /api/events/trace；/api/events 增加追查委托参数；
+                             lifespan 启动整理索引；首页新增场次追查面板与样式
+tests/test_events_trace.py   新增 12 个 pytest 用例
+scripts/trace_check.py       新增场次追查 HTTP 专项自测（49 断言）
+docs/trace_check_transcript.txt  新增专项实测转录（证据）
+README.md                    新增追查契约、/docs 演示第 9 步、命令与目录更新
+REPORT.md                    追加本章节
+```
+
+### 0.5 本轮余项与已知限制
+
+1. **仍未在本机实际 `docker compose up`**：沙箱无 docker/podman/nerdctl 运行时、
+   无 `/var/run/docker.sock`、当前用户无 sudo/root，且系统 Python 缺 pip/venv
+   （已在仓库 `.venv` 用钉版依赖完成与 Dockerfile 同命令的全部 HTTP 实测）。
+   Compose/Dockerfile 本轮无需结构性修改，新模块随 `COPY app ./app` 入镜像；
+   在有 Docker 的环境执行 `docker compose up --build -d` 即可做镜像级终验
+   （构建需可访问 PyPI）。
+2. 追查为**单库单进程**设计，与既有部署假设一致；索引维护在事件同事务内，
+   写入开销为每事件按批场次插入数行（演示规模毫秒级）；若未来事件量达数十万以上，
+   可再加 `(event_seq)` 覆盖或按时间分区，当前 `WITHOUT ROWID` 复合主键已足够。
+3. 页标记为无状态签名游标，**不做服务端会话存储**：标记本身只承诺其 claims
+   （选场/as_of/世代/游标），过期判定依赖世代 epoch；同一世代内标记长期有效
+   （直到翻到末页），符合“后续各页沿用首查范围”的要求；未实现标记 TTL/轮换。
+4. `setup/seed` 类生命周期事件的入账 payload 只含计数摘要、不含逐场清单，
+   按题目给定口径不参与场次命中（它们仍完整出现在 `/api/events` 最近流与
+   `/api/state`）；新写入的 setup 事件也未额外冗余 match_ids，以保持事件
+   payload 结构与旧数据一致。
+5. 与基线相同：无鉴权，`/api/demo/*` 可重置/播种，生产部署应关闭 `AUTO_SEED`
+   并加网关鉴权；并发先后分布随调度波动，产品保证的是线性化不变量而非固定胜负。
+6. 改动仍保留在工作区未提交（题目未要求 commit；当前 git 索引中基线文件呈
+   “已暂存删除 + 工作区未跟踪”的归档状态，与本轮代码无关）；如需提交可按分支
+   整理 `git add -A` 并附 Co-Authored-By 署名。
+
+---
+
+## 1. 需求逐条落实（基线功能）
 
 | 原题要求 | 落实位置与做法 |
 |---|---|

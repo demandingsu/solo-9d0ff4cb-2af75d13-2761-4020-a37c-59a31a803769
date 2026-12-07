@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
-from . import db
+from . import db, trace
 from .models import RegisterIn, SetupIn, SwapIn
 from .solver import InfeasibleError, solve_table
 
@@ -136,9 +136,28 @@ def _record_event(type_: str, payload: Any, result: Any, db_path: str | None = N
                 "INSERT INTO events(type, payload, result) VALUES (?,?,?)",
                 (type_, _json_dumps(payload), _json_dumps(result)),
             )
-            return int(cur.lastrowid)
+            seq = int(cur.lastrowid)
+            trace.index_event(c, seq, type_, payload)
+            return seq
     finally:
         conn.close()
+
+
+def trace_events(match_ids: Sequence[str] | None = None, page_token: str | None = None,
+                 cursor: str | None = None, limit: int = trace.DEFAULT_LIMIT,
+                 db_path: str | None = None) -> dict[str, Any]:
+    """按所选场次追查事件（登记按场次、换队按整批；seq 倒序键集分页）。
+
+    页标记携带首查选定场次、入账上界与赛程世代；清空/重载后旧标记返回
+    ``TRACE_PAGE_STALE``（ApiError 409），由路由层统一错误信封输出。
+    """
+    try:
+        return trace.query_trace(
+            match_ids=match_ids, page_token=page_token, cursor=cursor,
+            limit=limit, db_path=db_path,
+        )
+    except trace.TraceError as e:
+        raise ApiError(e.status_code, e.code, e.message, e.details) from e
 
 
 # --------------------------------------------------------------------------- #
@@ -171,13 +190,16 @@ def setup_competition(payload: SetupIn | dict, db_path: str | None = None,
     try:
         db.init_db(conn)
         with db.write_tx(conn) as c:
-            # 新的受理整单替换旧赛况；删除与写入在同一事务，求解失败即整体回滚
+            # 新的受理整单替换旧赛况；删除与写入在同一事务，求解失败即整体回滚。
+            # trace_* meta（页标记签名密钥/整理版本/世代）保留：世代由
+            # rotate_generation 轮换，使旧页标记在序号重用时仍被判失效。
             c.execute("DELETE FROM events")
             c.execute("DELETE FROM team_names")
             c.execute("DELETE FROM matches")
             c.execute("DELETE FROM teams")
-            c.execute("DELETE FROM meta")
+            c.execute("DELETE FROM meta WHERE key NOT LIKE 'trace\\_%' ESCAPE '\\'")
             c.execute("DELETE FROM sqlite_sequence WHERE name IN ('events')")
+            trace.rotate_generation(c)
 
             c.execute("INSERT INTO meta(key, value) VALUES('competition_name', ?)",
                       (payload.competition_name or "未命名演示赛",))
@@ -206,16 +228,18 @@ def setup_competition(payload: SetupIn | dict, db_path: str | None = None,
                 c.execute("INSERT INTO team_names(team_id, short, locked) VALUES(?,?,0)",
                           (tid, outcome.names[tid]))
 
+            event_payload = {"competition_name": payload.competition_name,
+                             "team_count": len(team_ids),
+                             "match_count": len(payload.matches)}
             cur = c.execute(
                 "INSERT INTO events(type, payload, result) VALUES(?,?,?)",
                 (event_type,
-                 _json_dumps({"competition_name": payload.competition_name,
-                              "team_count": len(team_ids),
-                              "match_count": len(payload.matches)}),
+                 _json_dumps(event_payload),
                  _json_dumps({"table": outcome.names,
                               "explored_nodes": outcome.explored_nodes})),
             )
             seq = int(cur.lastrowid)
+            trace.index_event(c, seq, event_type, event_payload)
             snap = load_snapshot(c)
             snap["event_seq"] = seq
             snap["solve"] = {"explored_nodes": outcome.explored_nodes}
@@ -234,10 +258,13 @@ def reset_state(db_path: str | None = None) -> dict[str, Any]:
     try:
         db.init_db(conn)
         with db.write_tx(conn) as c:
-            for table in ("events", "team_names", "matches", "teams", "meta"):
+            for table in ("events", "team_names", "matches", "teams"):
                 c.execute(f"DELETE FROM {table}")
+            # 保留 trace_* meta（签名密钥/整理版本），仅清空业务 meta 并轮换世代
+            c.execute("DELETE FROM meta WHERE key NOT LIKE 'trace\\_%' ESCAPE '\\'")
             c.execute("DELETE FROM sqlite_sequence WHERE name='events'")
-        return {"ok": True, "message": "已清空全部赛况与队名表"}
+            trace.rotate_generation(c)
+        return {"ok": True, "message": "已清空全部赛况与队名表；场次追查世代已轮换，旧页标记失效"}
     finally:
         conn.close()
 
@@ -331,13 +358,15 @@ def register_match(payload: RegisterIn | dict, db_path: str | None = None) -> di
                 if locked.get(tid) not in (None, short):
                     raise ApiError(500, "LOCK_CONFLICT", f"队伍 {tid} 锁定简称冲突")
 
+            register_payload = submitted
             cur = c.execute(
                 "INSERT INTO events(type, payload, result) VALUES(?,?,?)",
-                ("register", _json_dumps(submitted),
+                ("register", _json_dumps(register_payload),
                  _json_dumps({"approved": True, "locked_team_ids":
                               [payload.home_team_id, payload.away_team_id]})),
             )
             seq = int(cur.lastrowid)
+            trace.index_event(c, seq, "register", register_payload)
             snap = load_snapshot(c)
             return {
                 "approved": True,
@@ -395,11 +424,15 @@ def apply_swap(payload: SwapIn | dict, db_path: str | None = None) -> dict[str, 
             if screened:
                 # 在当前事务内留痕并提交；随后抛出的 ApiError 触发的 ROLLBACK
                 # 会因事务已结束而被 write_tx 忽略，退回事件因此保留。
-                c.execute(
+                batch_payload = payload.model_dump()
+                rej_cur = c.execute(
                     "INSERT INTO events(type, payload, result) VALUES(?,?,?)",
-                    ("swap_rejected", _json_dumps(payload.model_dump()),
+                    ("swap_rejected", _json_dumps(batch_payload),
                      _json_dumps({"code": "SWAP_TARGET_SCREENED", "screened": screened})),
                 )
+                # 被退回的批次同样按提交的整批场次入追查索引
+                trace.index_event(c, int(rej_cur.lastrowid),
+                                  "swap_rejected", batch_payload)
                 c.execute("COMMIT")
                 raise ApiError(
                     409, "SWAP_TARGET_SCREENED",
@@ -427,12 +460,16 @@ def apply_swap(payload: SwapIn | dict, db_path: str | None = None) -> dict[str, 
                     counted=counted,
                 )
             except InfeasibleError as e:
-                c.execute(
+                batch_payload = payload.model_dump()
+                rej_cur = c.execute(
                     "INSERT INTO events(type, payload, result) VALUES(?,?,?)",
-                    ("swap_rejected", _json_dumps(payload.model_dump()),
+                    ("swap_rejected", _json_dumps(batch_payload),
                      _json_dumps({"code": "SWAP_INFEASIBLE", "reason": e.reason,
                                  "conflicts": e.conflicts})),
                 )
+                # 排不出而整批退回的批次，也按其提交的整批场次入追查索引
+                trace.index_event(c, int(rej_cur.lastrowid),
+                                  "swap_rejected", batch_payload)
                 c.execute("COMMIT")
                 raise ApiError(
                     409, "SWAP_INFEASIBLE",
@@ -467,11 +504,14 @@ def apply_swap(payload: SwapIn | dict, db_path: str | None = None) -> dict[str, 
                 "explored_nodes": outcome.explored_nodes,
                 "locked_preserved": locked,
             }
+            batch_payload = payload.model_dump()
             cur = c.execute(
                 "INSERT INTO events(type, payload, result) VALUES(?,?,?)",
-                ("swap", _json_dumps(payload.model_dump()), _json_dumps(result_summary)),
+                ("swap", _json_dumps(batch_payload), _json_dumps(result_summary)),
             )
             seq = int(cur.lastrowid)
+            # 成功换队按提交的整批场次入索引（含本批次未被选中追查的其它场次）
+            trace.index_event(c, seq, "swap", batch_payload)
             snap = load_snapshot(c)
             return {
                 **result_summary,

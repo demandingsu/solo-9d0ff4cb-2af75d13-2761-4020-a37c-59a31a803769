@@ -51,6 +51,21 @@ CREATE TABLE IF NOT EXISTS meta (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
 );
+
+-- 场次 -> 入账事件 的派生倒排索引（首次追查时从 events.payload 一次性整理回填）。
+-- 登记事件按 payload.match_id 入索引；换队/退回批次按 payload.changes[*].match_id
+-- 整批入索引。一条事件命中多场时在本表有多行，追查时 GROUP/DISTINCT 去重，
+-- 故同一条事件在结果中只列一次。
+CREATE TABLE IF NOT EXISTS event_match_index (
+    event_seq   INTEGER NOT NULL REFERENCES events(seq) ON DELETE CASCADE,
+    match_id    TEXT NOT NULL,
+    match_role  TEXT NOT NULL,          -- register = 登记场次；swap_batch = 换队整批场次
+    PRIMARY KEY (event_seq, match_id)
+) WITHOUT ROWID;
+
+-- 追查主路径：按所选场次直接走索引取事件序号（倒序分页），不扫描其它场次的日志
+CREATE INDEX IF NOT EXISTS idx_ematch_match_seq
+    ON event_match_index(match_id, event_seq DESC);
 """
 
 

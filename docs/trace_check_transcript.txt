@@ -1,0 +1,76 @@
+==============================================================================
+辩论赛导播 · 场次追查（/api/events/trace）HTTP 自测
+项目根: /workspace  Python: /workspace/.venv/bin/python
+临时工作目录: /tmp/debate-trace-check-pts2plni
+==============================================================================
+
+##############################################################################
+# 阶段 A：旧 SQLite 库（无追查索引）直接可用 + 首次整理回填 + 索引分页
+##############################################################################
+  [PASS] 旧库确无 event_match_index 表
+  [PASS] healthz
+  [PASS] 旧库首查 m7 -> 200
+  [PASS] 旧库 m7 仅命中跨场批次 seq=2
+  [PASS] 旧库 m1 翻完全部页命中 302 条（期望 302）
+  [PASS] 跨页无重复且全局 seq 倒序
+  [PASS] 首条为最新历史日志 seq=304、末条为登记 seq=3
+  [PASS] 页数=16（15×20+2）且末页 has_more=false
+  分页请求耗时：avg=6.52ms max=7.16ms（16 页，全部走索引）
+  [PASS] 每页查询耗时 < 200ms
+  [PASS] 原 /api/events 最近查询对旧库照常
+  [PASS] 索引已回填且 m1 关联 302 行
+  [PASS] meta 标记整理版本=1 且世代存在
+  EXPLAIN QUERY PLAN: SEARCH event_match_index USING COVERING INDEX idx_ematch_match_seq (match_id=? AND event_seq<?)
+  [PASS] 分页计划使用 idx_ematch_match_seq 索引
+
+##############################################################################
+# 阶段 B：整批退回 / 翻页期间新入账 / 重载失效 三项自测（真实 HTTP）
+##############################################################################
+  [PASS] /docs 可访问且 openapi 含追查路径
+
+[B1] 载入 canonical -> 登记 m1 -> 跨场批次 -> 两类整批退回
+  [PASS] seed 200
+  [PASS] 登记 m1 放行
+  [PASS] cross-swap 200（整批 5 场）
+  [PASS] race-swap 整批退回 409 SWAP_TARGET_SCREENED
+  [PASS] 多场批次含已上屏场 -> 409 整批退回
+  trace m1,m7 -> [{"seq": 5, "type": "swap_rejected", "hit": ["m1"], "code": "SWAP_TARGET_SCREENED"}, {"seq": 4, "type": "swap_rejected", "hit": ["m1"], "code": "SWAP_TARGET_SCREENED"}, {"seq": 3, "type": "swap", "hit": ["m7"], "code": null}, {"seq": 2, "type": "register", "hit": ["m1"], "code": null}]
+  [PASS] m1,m7 命中 4 条（两次退回+跨场+登记）
+  [PASS] 单场退回日志按 m1 命中且保留整批 payload
+  [PASS] 多场退回日志在 m1,m7 页中按所选集合回显命中 m1，且 payload 含整批两场
+  [PASS] 选 m1,m9（并集）：多场退回事件命中两场且只列一次，另含只命中 m1 的登记/单场退回
+  [PASS] 选 m2,m7：跨场批次一条事件命中两场只列一次
+  [PASS] 跨场日志 payload 仍是完整 5 场批次
+  [PASS] 原最近事件查询 /api/events?limit=5 信封与倒序照常
+
+[B2] 整单替换为 4 队小赛 -> 12 笔 m1 换队；首查翻页途中再入 3 笔
+  [PASS] setup 小赛 200（赛程重载，世代轮换）
+  [PASS] 12 笔 m1 换队全部入账
+  [PASS] 首查第 1 页 5 条且带页标记，as_of 固定
+  首查 as_of_seq=13 第1页 seq=[13, 12, 11, 10, 9]
+  [PASS] 翻页期间新换队入账 200
+  [PASS] 翻页期间新换队入账 200
+  [PASS] 翻页期间新换队入账 200
+  [PASS] 旧页标记翻页 200
+  [PASS] 旧页标记翻页 200
+  [PASS] 旧标记走完共 3 页（5+5+2）
+  [PASS] 旧页范围恰为首查时 12 条、无重复、全部 <= as_of
+  [PASS] 新首查可见翻页期间新入账：共 15 条且最新 seq > as_of
+
+[B3] seed 重载与 reset 清空后旧页标记必须 409 TRACE_PAGE_STALE
+  [PASS] 小赛世界取得页标记
+  [PASS] seed 重载 canonical 200
+  [PASS] 重载后序号从 1 重用：seed=1、cross=2
+  [PASS] 重载后旧标记 -> 409 TRACE_PAGE_STALE 并提示重查
+  [PASS] 重载后重新首查正常：m7 命中新 cross seq=2
+  [PASS] canonical 新世界取得翻页标记
+  [PASS] reset 清空 200
+  [PASS] 清空后旧标记 -> 409 TRACE_PAGE_STALE
+  [PASS] 清空后重查返回空页（200）
+  [PASS] 无 match_ids/标记 -> 400 TRACE_MATCHES_REQUIRED
+  [PASS] 非法页标记 -> 400 TRACE_TOKEN_INVALID
+  [PASS] 原最近事件查询 /api/events 路由仍可用（清空后为空流信封）
+
+==============================================================================
+自测完成：全部断言通过（旧库整理 / 整批退回 / 翻页快照 / 重载失效）
+==============================================================================

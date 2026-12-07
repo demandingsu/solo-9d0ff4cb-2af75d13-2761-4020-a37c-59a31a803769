@@ -7,18 +7,25 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import ValidationError
 
-from . import db, seed, service
+from . import db, seed, service, trace
 from .config import AUTO_SEED, DB_PATH
 from .models import RegisterIn, SeedIn, SetupIn, SwapIn
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init_db(db.connect(DB_PATH))
+    # 启动即确保 schema（含场次-事件索引）并对旧库做一次性整理回填，
+    # 这样容器挂载旧 SQLite 卷时，首次追查前索引已就绪。
+    conn = db.connect(DB_PATH)
+    try:
+        db.init_db(conn)
+        trace.organize_trace_index(conn)
+    finally:
+        conn.close()
     if AUTO_SEED:
         conn = db.connect(DB_PATH)
         try:
@@ -93,9 +100,59 @@ def get_table():
     }
 
 
-@app.get("/api/events", tags=["审计"], summary="入账事件流（seq 即提交入账顺序）")
-def get_events(limit: int = 100):
+@app.get("/api/events", tags=["审计"],
+         summary="入账事件流（默认最近事件；带 match_ids/page_token 时走场次追查分页）")
+def get_events(
+    limit: int = 100,
+    match_ids: list[str] | None = Query(
+        default=None,
+        description="按所选场次追查：可重复参数 ?match_ids=m1&match_ids=m7，"
+                    "也支持逗号分隔 ?match_ids=m1,m7。登记事件按登记场次命中；"
+                    "换队/退回事件按提交的整批场次命中；一条事件命中多场只列一次。",
+    ),
+    page_token: str | None = Query(
+        default=None, description="首查响应中的 next_page_token；翻页沿用首查场次与入账上界"),
+    cursor: str | None = Query(default=None, description="page_token 的兼容别名"),
+):
+    if match_ids is not None or page_token is not None or cursor is not None:
+        return service.trace_events(
+            match_ids=match_ids, page_token=page_token, cursor=cursor,
+            limit=max(1, min(limit, trace.MAX_LIMIT)), db_path=DB_PATH,
+        )
     return {"events": service.list_events(limit=min(limit, 500), db_path=DB_PATH)}
+
+
+@app.get("/api/events/trace", tags=["审计追查"],
+         summary="按所选场次追查相关日志（seq 倒序、签名页标记分页、世代失效保护）",
+         description=(
+             "导播追查“哪几场比赛被同一批换队波及”的专用接口。\n\n"
+             "- **命中规则**：`register` 按登记场次 `payload.match_id`；"
+             "`swap` 与 `swap_rejected`（含整批退回）按提交批次的全部 "
+             "`payload.changes[*].match_id`。\n"
+             "- **去重**：一条事件命中多个所选场次只返回一次，"
+             "`matched_match_ids` 回显命中的所选场次。\n"
+             "- **分页**：首查传 `match_ids`（1..50 个），按 `seq DESC` 返回；"
+             "响应 `pagination.next_page_token` 为不透明签名标记，后续页原样回传，"
+             "服务端据此沿用首查场次与首查时已入账上界 `as_of_seq`，"
+             "翻页期间新入账不会渗入旧页。\n"
+             "- **失效保护**：赛程清空（`/api/demo/reset`）或重载"
+             "（`/api/setup`、`/api/demo/seed`）后轮换世代；即使 seq 从 1 重用，"
+             "旧标记返回 `409 TRACE_PAGE_STALE`，需重新首查。\n"
+             "- **旧库兼容**：旧版 SQLite 库首次调用时一次性解析历史事件回填"
+             " `event_match_index`，之后每页只走 `(match_id, event_seq DESC)` 索引。\n"
+             "- 不带任何追查参数的 `GET /api/events?limit=` 仍是原来的最近事件查询。"
+         ))
+def get_events_trace(
+    match_ids: list[str] | None = Query(default=None, description="所选场次 id（可重复或逗号分隔）"),
+    page_token: str | None = Query(default=None, description="上一页响应的 next_page_token"),
+    cursor: str | None = Query(default=None, description="page_token 兼容别名"),
+    limit: int = Query(default=trace.DEFAULT_LIMIT, ge=1, le=trace.MAX_LIMIT,
+                       description="每页条数（1..100，默认 20）"),
+):
+    return service.trace_events(
+        match_ids=match_ids, page_token=page_token, cursor=cursor,
+        limit=limit, db_path=DB_PATH,
+    )
 
 
 @app.post("/api/setup", tags=["受理"], summary="提交对阵与队伍（≤16，每队≤3 简称）并排出队名表")
@@ -166,10 +223,17 @@ _INDEX_HTML = """<!doctype html>
   button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;margin:4px 8px 4px 0;cursor:pointer}
   button.sec{background:#475569}
   pre{background:#020617;padding:12px;border-radius:8px;overflow:auto;max-height:360px;font-size:12px}
+  .trace-bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+  .trace-bar input{background:#020617;border:1px solid #334155;color:#e2e8f0;border-radius:8px;padding:8px 10px;font-size:14px;min-width:280px}
+  .trace-bar select{background:#020617;border:1px solid #334155;color:#e2e8f0;border-radius:8px;padding:8px}
+  .trace-status{margin:6px 0 10px;font-size:13px;color:#94a3b8;line-height:1.7}
+  .hit{background:#1d4ed8;border-radius:6px;padding:1px 7px;margin-right:4px;font-size:12px;white-space:nowrap}
+  .badge{background:#b45309;color:#fff;border-radius:6px;padding:1px 7px;font-size:12px;white-space:nowrap}
+  tr.same-batch td{background:#3a2c0e}
 </style></head>
 <body>
 <header><h1>辩论赛导播 · 短队名表服务</h1>
-<div><a href="/docs">📘 Swagger /docs</a><a href="/redoc">📕 ReDoc</a><a href="/api/state">/api/state</a><a href="/api/events">/api/events</a></div></header>
+<div><a href="/docs">📘 Swagger /docs</a><a href="/redoc">📕 ReDoc</a><a href="/api/state">/api/state</a><a href="/api/events">/api/events</a><a href="/api/events/trace?match_ids=m1,m7">场次追查示例</a></div></header>
 <main>
   <div class="cards">
     <div class="card">队伍数<b id="n-teams">-</b></div>
@@ -188,6 +252,25 @@ _INDEX_HTML = """<!doctype html>
   <h3>队伍名表</h3>
   <table><thead><tr><th>队伍</th><th>全称</th><th>报名简称</th><th>现用</th><th>锁定</th></tr></thead>
   <tbody id="teams"></tbody></table>
+  <h3>场次追查：选几场，看是否被同一批换队波及（seq 倒序分页）</h3>
+  <div class="trace-bar">
+    <input id="trace-matches" placeholder="场次 id，逗号分隔，如 m1,m7（也可 m2,m7）" value="m1,m7"/>
+    <select id="trace-limit">
+      <option value="5">每页 5 条</option>
+      <option value="10" selected>每页 10 条</option>
+      <option value="20">每页 20 条</option>
+      <option value="50">每页 50 条</option>
+    </select>
+    <button onclick="traceFirst()">🔍 首查</button>
+    <button class="sec" id="trace-next-btn" onclick="traceNext()" disabled>下一页（沿用首查场次/入账范围）</button>
+    <button class="sec" onclick="traceReset()">清除标记</button>
+  </div>
+  <div id="trace-status" class="trace-status">填写场次后点「首查」。登记日志按登记场次命中；换队与退回批次按整批场次命中；
+  一条事件命中多场只列一次并标黄。赛程清空/重载后旧页标记会被退回并提示重查。</div>
+  <table id="trace-table" style="display:none">
+    <thead><tr><th>seq</th><th>类型</th><th>命中的所选场次</th><th>入账时间</th><th>日志要点（换队为整批场次）</th></tr></thead>
+    <tbody id="trace-rows"></tbody></table>
+  <pre id="trace-raw" style="display:none"></pre>
   <h3>最近入账事件</h3><pre id="events">loading…</pre>
 </main>
 <script>
@@ -212,6 +295,85 @@ async function act(url, method){
   const j = await r.json().catch(()=>null);
   alert(r.ok ? ('操作成功：'+url) : ('被退回/冲突：'+JSON.stringify(j?.error??j)));
   await load();
+}
+
+// ---- 场次追查面板 ----
+let traceToken = null;
+function traceBatchSummary(e){
+  if(e.type === 'register'){
+    return `登记 ${e.payload.match_id}：${e.payload.home_short} vs ${e.payload.away_short}`;
+  }
+  if(e.type === 'swap' || e.type === 'swap_rejected'){
+    const ch = (e.payload.changes||[]).map(c => `${c.match_id}:${c.home_team_id}→${c.away_team_id}`).join('；');
+    const code = e.result && e.result.code ? ` [${e.result.code}]` : '';
+    return `${e.type}${code} · 整批 ${(e.payload.changes||[]).length} 场：${ch}`;
+  }
+  return e.type;
+}
+async function traceFetch(url){
+  const r = await fetch(url);
+  const j = await r.json().catch(()=>null);
+  if(!r.ok){
+    const code = j?.error?.code || ('HTTP '+r.status);
+    traceToken = null;
+    document.getElementById('trace-next-btn').disabled = true;
+    const tip = code === 'TRACE_PAGE_STALE'
+      ? '⚠ 赛程已清空或重载（即使序号重用），旧页标记已退回失效。请重新点「首查」。'
+      : `追查失败 ${code}：${j?.error?.message ?? ''}`;
+    document.getElementById('trace-status').innerHTML = `<span class="bad">${tip}</span>`;
+    return null;
+  }
+  return j;
+}
+function renderTrace(j, append){
+  const p = j.pagination, q = j.query;
+  document.getElementById('trace-next-btn').disabled = !p.has_more;
+  document.getElementById('trace-status').innerHTML =
+    `选场 <b>${q.match_ids.join(', ')}</b> ｜ 首查入账上界 as_of_seq=<b>${q.as_of_seq}</b> ` +
+    `｜ 世代 ${String(q.epoch).slice(0,8)}… ｜ 范围内命中事件 <b>${p.total}</b> 条 ｜ ` +
+    `本页 ${p.returned} 条 ｜ ${p.has_more ? '还有下一页' : '已到末页'}`;
+  const html = j.events.map(e => {
+    const multi = e.matched_match_ids.length >= 2;
+    const hits = e.matched_match_ids.map(m => `<span class="hit">${m}</span>`).join('');
+    return `<tr${multi ? ' class="same-batch"' : ''}><td>${e.seq}</td><td>${e.type}</td>` +
+      `<td>${hits}${multi ? ' <span class="badge">同一批命中多场·只列一次</span>' : ''}</td>` +
+      `<td>${e.created_at}</td><td>${traceBatchSummary(e)}</td></tr>`;
+  }).join('');
+  const tbody = document.getElementById('trace-rows');
+  if(append){ tbody.insertAdjacentHTML('beforeend', html); } else { tbody.innerHTML = html; }
+  document.getElementById('trace-table').style.display = 'table';
+  const raw = document.getElementById('trace-raw');
+  raw.style.display = 'block';
+  raw.textContent = JSON.stringify(j, null, 2);
+}
+async function traceFirst(){
+  const raw = document.getElementById('trace-matches').value.trim();
+  if(!raw){ alert('请填写至少一个场次 id，如 m1,m7'); return; }
+  const ids = raw.split(',').map(s => s.trim()).filter(Boolean);
+  const q = new URLSearchParams();
+  ids.forEach(m => q.append('match_ids', m));
+  q.set('limit', document.getElementById('trace-limit').value);
+  const j = await traceFetch('/api/events/trace?' + q.toString());
+  if(!j) return;
+  traceToken = j.pagination.next_page_token;
+  renderTrace(j, false);
+}
+async function traceNext(){
+  if(!traceToken) return;
+  const q = new URLSearchParams({page_token: traceToken,
+    limit: document.getElementById('trace-limit').value});
+  const j = await traceFetch('/api/events/trace?' + q.toString());
+  if(!j) return;
+  traceToken = j.pagination.next_page_token;
+  renderTrace(j, true);
+}
+function traceReset(){
+  traceToken = null;
+  document.getElementById('trace-rows').innerHTML = '';
+  document.getElementById('trace-table').style.display = 'none';
+  document.getElementById('trace-raw').style.display = 'none';
+  document.getElementById('trace-status').textContent = '标记已清除；填写场次后点「首查」。';
+  document.getElementById('trace-next-btn').disabled = true;
 }
 load();
 </script>

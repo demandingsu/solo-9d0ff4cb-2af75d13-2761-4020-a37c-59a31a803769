@@ -1,10 +1,10 @@
 ==============================================================================
 辩论赛导播队名表 · 端到端实测
-项目根: /workspace  Python: /tmp/debate-venv/bin/python
-DB: /tmp/debate-live-qyred462/live.db  Base: http://127.0.0.1:46153
+项目根: /workspace  Python: /workspace/.venv/bin/python
+DB: /tmp/debate-live-5qb0edey/live.db  Base: http://127.0.0.1:37143
 ==============================================================================
 
-[0] GET /healthz -> 200 {'status': 'ok', 'db': '/tmp/debate-live-qyred462/live.db', 'auto_seed': False}
+[0] GET /healthz -> 200 {'status': 'ok', 'db': '/tmp/debate-live-5qb0edey/live.db', 'auto_seed': False}
   [PASS] healthz ok
   [PASS] /docs 可访问
 
@@ -59,7 +59,7 @@ HTTP 200
   [PASS] 每队现用简称均在报名简称内
 
 [3] 顺序碰撞 A：全新种子 -> 先上屏登记 m1 -> 再提交 m1 换队
-登记 m1(正确画面) -> HTTP 200: [{"team_id": "t_qf", "short": "清风", "locked_at": "2026-12-07T09:27:23+00:00"}, {"team_id": "t_my", "short": "明月", "locked_at": "2026-12-07T09:27:23+00:00"}]
+登记 m1(正确画面) -> HTTP 200: [{"team_id": "t_qf", "short": "清风", "locked_at": "2026-12-07T23:26:02+00:00"}, {"team_id": "t_my", "short": "明月", "locked_at": "2026-12-07T23:26:02+00:00"}]
   [PASS] 登记放行
   [PASS] 锁定 qf/my
 撞车换队 -> HTTP 409 SWAP_TARGET_SCREENED: 换队只能调整未上屏的对阵；以下场次已登记上屏，本批次整体退回，原对阵与队名表不变
@@ -93,22 +93,22 @@ HTTP 200 renamed=[]
   [PASS] 审计事件跨重启保留
 
 [7] 并发赛跑：8 轮，每轮种子后用屏障同时提交 登记(m1旧画面) 与 m1换队
-  轮1: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
-  [PASS] 轮1 登记先入账不变量
+  轮1: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
+  [PASS] 轮1 换队先入账不变量
   轮2: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
   [PASS] 轮2 换队先入账不变量
-  轮3: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
-  [PASS] 轮3 换队先入账不变量
-  轮4: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
-  [PASS] 轮4 登记先入账不变量
+  轮3: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
+  [PASS] 轮3 登记先入账不变量
+  轮4: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
+  [PASS] 轮4 换队先入账不变量
   轮5: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
   [PASS] 轮5 换队先入账不变量
   轮6: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
   [PASS] 轮6 换队先入账不变量
   轮7: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
   [PASS] 轮7 换队先入账不变量
-  轮8: register={'status': 409, 'code': 'REGISTRATION_MISMATCH'} swap={'status': 200, 'code': 'OK'} | m1=t_qf/t_bh registered=False locked=[]
-  [PASS] 轮8 换队先入账不变量
+  轮8: register={'status': 200, 'code': None} swap={'status': 409, 'code': 'SWAP_TARGET_SCREENED'} | m1=t_qf/t_my registered=True locked=['t_my', 't_qf']
+  [PASS] 轮8 登记先入账不变量
 
 并发赛跑入账顺序分布: {'register_first': 2, 'swap_first': 6}
   [PASS] 8 轮全部满足线性化不变量
@@ -117,8 +117,9 @@ HTTP 200 renamed=[]
         两种顺序的强覆盖另见 tests/test_concurrency.py（10 轮真线程，4:6）。
 
 [8] 最近事件流（/api/events，前 10 条）
-  seq=  2 swap             2026-12-07 09:27:26 result={"accepted": true, "changed_matches": ["m1"], "renamed": [], "renamed_count": 0, "optimal_renamed_retained": 0, "secondary_changes": 0, "explored_nodes": 42, "l
-  seq=  1 seed             2026-12-07 09:27:26 result={"table": {"t_qf": "清风", "t_my": "明月", "t_ch": "长河", "t_lx": "星", "t_gc": "古潮", "t_hm": "寒梅", "t_xf1": "星火", "t_xf2": "星火", "t_zf": "燧光", "t_yh": "燎原", "t_xb": 
+  seq=  3 swap_rejected    2026-12-07 23:26:05 result={"code": "SWAP_TARGET_SCREENED", "screened": [{"match_id": "m1", "registered_at": "2026-12-07T23:26:05+00:00"}]}
+  seq=  2 register         2026-12-07 23:26:05 result={"approved": true, "locked_team_ids": ["t_qf", "t_my"]}
+  seq=  1 seed             2026-12-07 23:26:04 result={"table": {"t_qf": "清风", "t_my": "明月", "t_ch": "长河", "t_lx": "星", "t_gc": "古潮", "t_hm": "寒梅", "t_xf1": "星火", "t_xf2": "星火", "t_zf": "燧光", "t_yh": "燎原", "t_xb": 
 
 ==============================================================================
 实测完成：全部断言通过
